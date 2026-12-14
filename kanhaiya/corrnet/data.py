@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from .frame_reader import resolve_frames
+from .augment import RandomCrop, RandomHorizontalFlip, ToTensor, TemporalRescale, CenterCrop
 
 
 VOCAB_HASH = "7c336bd239e36216b1f7eb856567c84ca15acbf589ce627a772e7f7c766d222a"
@@ -44,21 +45,45 @@ def ctc_steps(labels):
     return len(labels) + sum(a == b for a, b in zip(labels, labels[1:]))
 
 
-def read_clip(root, split, row, device):
-    name, labels = row
+def read_frames(root, split, name):
     _, paths = resolve_frames(Path(root), split, name)
-    steps = (len(paths) + 3) // 4
-    if split == "train" and steps < ctc_steps(labels):
-        return None
     frames = []
     for path in paths:
         image = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
             raise ValueError(f"Unreadable image: {path}")
         image = cv2.resize(image, (256, 256), interpolation=cv2.INTER_LANCZOS4)
-        frames.append(cv2.cvtColor(image[16:240, 16:240], cv2.COLOR_BGR2RGB))
-    raw = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2)
+        frames.append(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+    return frames
+
+
+def pad(raw, steps):
     right = 4 * steps + 6 - len(raw)
     padded = torch.cat((raw[:1].expand(6, -1, -1, -1), raw,
                         raw[-1:].expand(right, -1, -1, -1)))
-    return padded.to(device, dtype=torch.float32).div_(127.5).sub_(1)
+    return padded
+
+
+def read_clip(root, split, row, device):
+    frames = read_frames(root, split, row[0])
+    raw = ToTensor()(CenterCrop(224)(frames))
+    return pad(raw, (len(raw) + 3) // 4).to(device, dtype=torch.float32).div_(127.5).sub_(1)
+
+
+def training_batch(root, rows, device):
+    # Same crop, flip, temporal resampling, length sorting and padding as BaseFeeder.
+    batch = []
+    for name, labels in rows:
+        frames = RandomCrop(224)(read_frames(root, "train", name))
+        raw = ToTensor()(RandomHorizontalFlip(0.5)(frames))
+        raw = TemporalRescale(0.2, 1)(raw)
+        if (len(raw) + 3) // 4 < ctc_steps(labels):
+            return None
+        batch.append((raw, labels))
+    batch.sort(key=lambda item: len(item[0]), reverse=True)
+    steps = [(len(raw) + 3) // 4 for raw, _ in batch]
+    lengths = torch.tensor([4 * n + 12 for n in steps])
+    video = torch.stack([pad(raw, steps[0]) for raw, _ in batch])
+    labels = torch.tensor([label for _, sequence in batch for label in sequence])
+    target_lengths = torch.tensor([len(sequence) for _, sequence in batch])
+    return video.to(device, dtype=torch.float32).div_(127.5).sub_(1), lengths, labels, target_lengths

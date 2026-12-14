@@ -29,7 +29,7 @@ def sites(model, stage):
     raise ValueError(stage)
 
 
-def replace(model, stage, steps, limits=None):
+def _replace(model, stage, steps, limits):
     root = sites(model, stage)
     targets = [(name, m) for name, m in root.named_modules() if isinstance(m, nn.ReLU)]
     if len(targets) != {"backbone": 17, "temporal": 2}[stage]:
@@ -40,8 +40,18 @@ def replace(model, stage, steps, limits=None):
         setattr(root.get_submodule(parent), key, layer.to(next(model.parameters()).device))
 
 
+def convert(model, steps, limits=None):
+    """Convert both parts together before constructing the optimizer."""
+    for stage, prefix in (("backbone", "conv2d."), ("temporal", "conv1d.temporal_conv.")):
+        local = None if limits is None else {k[len(prefix):]: v for k, v in limits.items()
+                                             if k.startswith(prefix)}
+        _replace(model, stage, steps, local)
+    if len(clip_values(model)) != 19 or any(isinstance(m, nn.ReLU) for m in model.modules()):
+        raise RuntimeError("Expected all 19 CorrNet ReLU sites to be converted")
+
+
 @torch.no_grad()
-def calibrate(model, stage, videos, seed):
+def calibrate(model, videos, seed):
     """Sample a bounded number of post-ReLU values per site and training clip."""
     model.eval()
     samples = {}
@@ -56,7 +66,7 @@ def calibrate(model, stage, videos, seed):
         return hook
 
     try:
-        for name, layer in sites(model, stage).named_modules():
+        for name, layer in model.named_modules():
             if isinstance(layer, nn.ReLU):
                 hooks.append(layer.register_forward_hook(collect(name)))
         for video in videos:

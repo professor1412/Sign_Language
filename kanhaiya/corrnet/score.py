@@ -74,7 +74,7 @@ def evaluate(model, dev, args, official, folder):
     errors = total = 0
     for i, row in enumerate(dev, 1):
         video = read_clip(args.data, "dev", row, args.device)
-        scores, _ = model(video)
+        scores = model(video)["sequence_logits"]
         if not torch.isfinite(scores).all():
             raise FloatingPointError(f"Non-finite dev scores for {row[0]}")
         if official:

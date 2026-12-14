@@ -1,8 +1,26 @@
 """CorrNet ResNet18 adapted from hulianyuyy/CorrNet (see README)."""
+from contextlib import contextmanager, nullcontext
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
+
+
+@contextmanager
+def preserve_stats(module):
+    """Recompute with batch statistics without updating the running averages twice."""
+    saved = []
+    for layer in module.modules():
+        if isinstance(layer, nn.BatchNorm3d):
+            for name in ("running_mean", "running_var", "num_batches_tracked"):
+                original = getattr(layer, name)
+                saved.append((layer, name, original))
+                setattr(layer, name, original.clone())
+    try:
+        yield
+    finally:
+        for layer, name, original in saved:
+            setattr(layer, name, original)
 
 
 class Get_Correlation(nn.Module):
@@ -146,9 +164,24 @@ class ResNet(nn.Module):
 
     chunk_size = 16
 
+    def stem(self, x):
+        return self.maxpool(self.relu(self.bn1(self.conv1(x))))
+
+    def train_spatial(self, layer, x):
+        # Use the full batch and time axis for training BatchNorm, as in CorrNet.
+        module = self.bn1 if layer == self.stem else layer
+        return checkpoint(layer, x, use_reentrant=False,
+                          context_fn=lambda: (nullcontext(), preserve_stats(module)))
+
     def forward(self, x):
+        if self.training:
+            x = self.train_spatial(self.stem, x)
+            x = self.train_spatial(self.layer1, x)
         for i, layer in enumerate((self.early_layers, self.layer3, self.layer4)):
-            x = self.chunks(layer, x)
+            if self.training:
+                x = self.train_spatial(self.layer2 if i == 0 else layer, x)
+            else:
+                x = self.chunks(layer, x)
             corr = getattr(self, f"corr{i+1}")
             x = x + self.chunks(corr, x, halo=4) * self.alpha[i]
         x = x.transpose(1, 2).flatten(0, 1)
